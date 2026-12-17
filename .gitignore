@@ -1,0 +1,22 @@
+# Corpus, exports, and indexes. These are personal writing, not source.
+data/
+corpus/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+eval/
+
+# Secrets
+.env
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

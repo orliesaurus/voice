@@ -1,0 +1,51 @@
+"""Export parent-post -> real-reply pairs for a later LoRA run. This does not train anything."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from voice.models import Record
+from voice.store import load_records
+
+
+def export_pairs(
+    connection: sqlite3.Connection,
+    path: Path,
+    *,
+    before: str | None = None,
+) -> dict[str, int]:
+    """Write JSONL with `prompt` (parent) and `completion` (the real reply).
+
+    `before` drops replies dated on or after that ISO timestamp, which is how you
+    keep a time holdout out of a future training file. Undated replies are kept.
+    """
+    replies = [record for record in load_records(connection) if record.type == "reply"]
+    kept: list[Record] = []
+    skipped_cutoff = 0
+    skipped_no_parent = 0
+    for record in replies:
+        if before is not None and record.date is not None and record.date >= before:
+            skipped_cutoff += 1
+            continue
+        if not record.parent_text or not record.text.strip():
+            skipped_no_parent += 1
+            continue
+        kept.append(record)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for record in kept:
+            row = {
+                "prompt": record.parent_text,
+                "completion": record.text,
+                "id": record.id,
+                "date": record.date,
+                "source": record.source,
+            }
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return {
+        "exported": len(kept),
+        "skipped_cutoff": skipped_cutoff,
+        "skipped_no_parent": skipped_no_parent,
+    }

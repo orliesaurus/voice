@@ -1,1 +1,130 @@
 # voice
+
+Drafts that sound like orlie (@sunglassesface). You give it a topic, or a post to reply to, and a format: an X reply, an X post, or an essay. It pulls similar real writing from a local corpus and writes a few options that follow a style guide you edit by hand.
+
+Nothing here is fine-tuned. Records keep the parent post next to the real reply, and `voice export-pairs` writes those out as prompt → completion pairs for a later LoRA.
+
+## Setup
+
+Python 3.11 or newer, with [uv](https://docs.astral.sh/uv/).
+
+```bash
+uv sync
+cp .env.example .env
+```
+
+`VOICE_LLM_BASE_URL`, `VOICE_LLM_API_KEY`, and `VOICE_LLM_MODEL` point at any server that implements `POST /v1/chat/completions`. A key is required when the base URL is `api.openai.com`. A local server such as Ollama can leave the key empty:
+
+```bash
+VOICE_LLM_BASE_URL=http://127.0.0.1:11434/v1
+VOICE_LLM_MODEL=llama3.1
+```
+
+## Use
+
+Put an X archive export (the folder or zip that contains `data/tweets.js`) or a folder of notes through the pipeline:
+
+```bash
+uv run voice ingest /path/to/archive -o data/corpus.jsonl --fetch-parents
+uv run voice index data/corpus.jsonl
+uv run voice style
+# edit style_guide.md
+uv run voice write --format reply --parent "the post you are replying to"
+uv run voice write --format post --topic "a small opinion"
+uv run voice write --format essay --topic "why that meeting should have been a sentence"
+uv run voice eval --holdout 20 --out eval
+uv run voice export-pairs --before <cutoff printed by eval> -o data/pairs.jsonl
+uv run voice mcp
+```
+
+The first `voice index` downloads `BAAI/bge-small-en-v1.5` (a small local model, 384 dimensions). `data/`, `*.db`, `corpus/`, and `eval/` are gitignored. They hold the personal corpus.
+
+`tests/fixtures` is a synthetic stand-in, not real posts. It is enough to see the commands run. `--embedder hash` skips the model download:
+
+```bash
+uv run voice ingest tests/fixtures -o data/corpus.jsonl --parents tests/fixtures/parents.json
+uv run voice index data/corpus.jsonl --embedder hash
+```
+
+You still need an LLM for `style`, `write`, and `eval`.
+
+## Commands
+
+`voice ingest PATH` reads a file, a directory, or a zip and writes JSONL.
+
+- X archive files named `tweets*.js`: strip the `window.YTD.tweets... =` prefix, drop retweets, keep `full_text`, `created_at`, and `in_reply_to_status_id_str`. When the archive includes a longer `note_tweet`, that text is stored instead, because `full_text` is the truncated copy. If the parent tweet is in the archive, its text is stored on the reply. Anything still missing can be filled with `--parents ids.json` (a JSON object of status id → text) or `--fetch-parents` (`X_BEARER_TOKEN`, `GET /2/tweets`).
+- `.md`, `.txt`, `.html`, `.docx`, and `.pdf` are read too. Docx uses paragraphs and table cells. Optional frontmatter on text files:
+
+```yaml
+---
+type: reply
+date: 2024-01-15
+parent_text: the post being answered
+---
+```
+
+Without frontmatter, a `parent_text` makes a reply, a heading or a long piece makes an essay, and a short piece makes a post.
+
+Every record has `type` (`reply`, `post`, `essay`, `other`), `date`, `length` (characters), `source`, `text`, and `parent_text`.
+
+`voice index CORPUS` rebuilds one SQLite file (`data/voice.db` by default) with the records, an FTS5 index (porter tokenizer), and a sqlite-vec index. Search merges the two lists with reciprocal rank fusion (k = 60) and can filter by type. Replies are embedded with their parent post, because that is what a new reply is queried by. `--embedder hash` is a token-hashing stand-in for tests. Do not query a hash index with the fastembed model, or the reverse. Re-run `voice index` if you switch.
+
+`voice style` samples the corpus across types and time and asks the model for `style_guide.md`: sentence length, vocabulary, openings and closings, humor, recurring opinions, and a `## Never write` bullet list. Edit that file. The command will not overwrite it unless you pass `--force`.
+
+`voice write` takes 5–10 nearest examples of the same format, then prompts the model with the style guide, those examples, and the never-write list. It prints N options separated by a line of `---`. A reply needs `--parent`. A post or essay needs `--topic`. `--examples` must be from 5 to 10; a smaller corpus simply returns fewer.
+
+`voice eval` holds out the most recent dated replies that have parent text, leaving at least one older reply in the pool. It drafts one reply per parent using only older records, then writes `eval/comparison.md` (parent, then A and B, shuffled) and `eval/answer_key.json` (which letter is the real reply). The style guide on disk is used as-is. It is not regenerated from the train split, so if you built it on the full corpus it can reflect held-out writing. For a stricter check, write the guide from an older export first.
+
+`voice export-pairs` writes JSONL shaped for a later LoRA. Replies with no parent text are skipped. `--before` drops replies dated on or after an ISO timestamp (the cutoff `voice eval` prints), so the holdout stays out of a training file. Undated replies are kept.
+
+```json
+{"prompt": "the parent post", "completion": "the real reply", "id": "x:1", "date": "2024-01-03T12:00:00+00:00", "source": "data/tweets.js"}
+```
+
+`voice mcp` serves one tool, `write_like_orlie`, over stdio, using the official Python MCP SDK (`mcp` 2.x, `MCPServer`). `voice-mcp` is the same entry point.
+
+- `text`: the post being replied to, or the topic of a post or essay
+- `format`: `reply`, `post`, or `essay`
+- `n`: how many drafts (1–10), separated by `---`
+
+The server reads `VOICE_DB` (default `data/voice.db`) and `VOICE_STYLE_GUIDE` (default `style_guide.md`), and it uses whichever embedder built the index.
+
+```json
+{
+  "mcpServers": {
+    "voice": {
+      "command": "uv",
+      "args": ["run", "voice", "mcp"],
+      "cwd": "/absolute/path/to/voice",
+      "env": {
+        "VOICE_LLM_BASE_URL": "https://api.openai.com/v1",
+        "VOICE_LLM_API_KEY": "set-this-locally",
+        "VOICE_LLM_MODEL": "gpt-4o-mini"
+      }
+    }
+  }
+}
+```
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+The tests run the fixture corpus through ingest, index, style, write, eval, export, the CLI, and the MCP tool. The LLM is mocked. Indexing uses the hash embedder, so the suite does not download a model or call the network.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `src/voice/ingest.py` | Archive, files, zip, optional parent fetcher |
+| `src/voice/embed.py` | fastembed bge-small, and the hash stand-in |
+| `src/voice/store.py` | SQLite, FTS5, sqlite-vec, reciprocal rank fusion |
+| `src/voice/style.py` | Style guide and the never-write list |
+| `src/voice/generate.py` | Drafts |
+| `src/voice/evaluate.py` | Time holdout and the blind comparison |
+| `src/voice/export.py` | Prompt/completion pairs |
+| `src/voice/cli.py` | The commands above |
+| `src/voice/mcp_server.py` | `write_like_orlie` |
+| `tests/fixtures` | Synthetic corpus |
