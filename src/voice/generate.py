@@ -22,6 +22,27 @@ FORMATS = {
 }
 
 
+# Reply prompts keep a couple of slots for plain replies (no known parent) as extra voice samples.
+PLAIN_REPLY_SLOTS = 2
+
+# Measured on his real replies: median 36 chars, 58% are 8 words or fewer, ~70% start with a
+# capital, ~24% are questions, ~4% contain laughter. Earlier prompts drifted long, lowercase,
+# question-heavy, and laugh-heavy, so the reply rules state the real numbers outright.
+REPLY_RULES = (
+    "Reply rules: react to what the parent actually says, the way he would in a few seconds. "
+    "Length: his median reply is about 36 characters; half fall between 19 and 69 characters, "
+    "and most are 1-8 words or one short sentence. One sentence or fragment, then stop; never add "
+    "a second sentence or tack a follow-up question onto a statement. "
+    "Be specific to this parent: a concrete take, a personal angle, a blunt disagreement, or a short "
+    'pointed question. Avoid interchangeable filler ("Wild", "Link?", "Big if true") unless '
+    "nothing more specific fits. "
+    "Start with a normal capital letter unless the examples show otherwise. "
+    "Use laughter (lol, hahaha) only when the parent is genuinely funny. "
+    "Do not restate the parent, do not explain the joke, and do not bring in his own topics "
+    "unless the parent is about them. Dry and plain beats clever."
+)
+
+
 @dataclass(slots=True)
 class Drafts:
     options: list[str]
@@ -53,16 +74,31 @@ def generate_drafts(
     kind = normalize_format(format)
     _check_request(kind, topic, parent, n, examples)
     query = parent if kind == "reply" else (topic or "")
+    chosen: list[Record] = []
+    if kind == "reply":
+        # Lead with replies to similar parent posts, so the model sees parent -> reply pairs.
+        pairs = search(
+            connection,
+            embedder,
+            query,
+            kind=kind,
+            limit=max(examples - PLAIN_REPLY_SLOTS, 1),
+            before=before,
+            exclude_ids=exclude_ids,
+            with_parent=True,
+        )
+        chosen = [hit.record for hit in pairs]
+    taken = {record.id for record in chosen} | set(exclude_ids or ())
     hits = search(
         connection,
         embedder,
         query,
         kind=kind,
-        limit=examples,
+        limit=examples - len(chosen),
         before=before,
-        exclude_ids=exclude_ids,
+        exclude_ids=taken,
     )
-    chosen = [hit.record for hit in hits]
+    chosen.extend(hit.record for hit in hits)
     system, user = build_prompt(
         style_guide=style_guide,
         kind=kind,
@@ -97,6 +133,8 @@ def build_prompt(
         "guide, or that the text was generated. "
         "When more than one option is requested, separate options with a line that contains only ---."
     )
+    if kind == "reply":
+        system += " " + REPLY_RULES
     task_lines = [
         "STYLE GUIDE",
         style_guide.strip(),
@@ -117,7 +155,12 @@ def build_prompt(
         "TOPIC",
         (topic or "").strip() or "(none)",
         "",
-        "Write the options now.",
+        (
+            "Write the options now. Each option is only the reply text: one short, specific "
+            "sentence or fragment (about 20-70 characters), no follow-up question, no added laughter."
+            if kind == "reply"
+            else "Write the options now."
+        ),
     ]
     return system, "\n".join(task_lines)
 
@@ -143,10 +186,10 @@ def _format_examples(records: list[Record]) -> str:
         return "(no similar examples in the corpus)"
     blocks = []
     for index, record in enumerate(records, start=1):
-        lines = [f"Example {index} ({record.type}, {record.date or 'undated'}):"]
+        lines = [f"Example {index} ({record.type}):"]
         if record.parent_text:
-            lines.append(f"Parent:\n{record.parent_text}")
-            lines.append(f"Wrote:\n{record.text}")
+            lines.append(f"Parent: {record.parent_text}")
+            lines.append(f"Reply: {record.text}")
         else:
             lines.append(record.text)
         blocks.append("\n".join(lines))

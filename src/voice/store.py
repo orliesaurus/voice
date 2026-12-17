@@ -111,8 +111,13 @@ def search(
     limit: int = 8,
     before: str | None = None,
     exclude_ids: set[str] | None = None,
+    with_parent: bool = False,
 ) -> list[Scored]:
-    """Hybrid search. `before` is an exclusive ISO cutoff. Missing dates stay eligible."""
+    """Hybrid search. `before` is an exclusive ISO cutoff. Missing dates stay eligible.
+
+    `with_parent` keeps only replies whose parent text is known, so a new reply can be shown
+    how he answered similar parent posts.
+    """
     _check_embedder(connection, embedder)
     if kind is not None and kind not in TYPES:
         raise ValueError(f"unknown type {kind!r}")
@@ -120,8 +125,18 @@ def search(
     pool = max(limit * 5, 40) + len(exclude)
     fused = reciprocal_rank_fusion(
         [
-            _fts_ids(connection, query, kind=kind, before=before, limit=pool),
-            _vec_ids(connection, embedder, query, kind=kind, before=before, limit=pool),
+            _fts_ids(
+                connection, query, kind=kind, before=before, limit=pool, with_parent=with_parent
+            ),
+            _vec_ids(
+                connection,
+                embedder,
+                query,
+                kind=kind,
+                before=before,
+                limit=pool,
+                with_parent=with_parent,
+            ),
         ]
     )
     scored: list[Scored] = []
@@ -285,6 +300,7 @@ def _fts_ids(
     kind: str | None,
     before: str | None,
     limit: int,
+    with_parent: bool = False,
 ) -> list[str]:
     match = _fts_query(query)
     if not match:
@@ -297,6 +313,8 @@ def _fts_ids(
     if before is not None:
         sql += " AND date < ?"
         params.append(before)
+    if with_parent:
+        sql += " AND parent_text != ''"
     sql += " ORDER BY rank LIMIT ?"
     params.append(limit)
     try:
@@ -314,10 +332,13 @@ def _vec_ids(
     kind: str | None,
     before: str | None,
     limit: int,
+    with_parent: bool = False,
 ) -> list[str]:
     if not query.strip():
         return []
     vector = embedder.embed_query(query)
+    if with_parent:
+        return _vec_ids_with_parent(connection, vector, kind=kind, before=before, limit=limit)
     sql = """
         SELECT document_rowid, distance
         FROM documents_vec
@@ -342,6 +363,33 @@ def _vec_ids(
         if found is not None:
             ids.append(found["id"])
     return ids
+
+
+def _vec_ids_with_parent(
+    connection: sqlite3.Connection,
+    vector: list[float],
+    *,
+    kind: str | None,
+    before: str | None,
+    limit: int,
+) -> list[str]:
+    """Exact scan over replies with parent text. That set is small, so no ANN filter is needed."""
+    sql = """
+        SELECT d.id
+        FROM documents AS d
+        JOIN documents_vec AS v ON v.document_rowid = d.rowid
+        WHERE d.parent_text IS NOT NULL AND d.parent_text != ''
+    """
+    params: list[object] = []
+    if kind is not None:
+        sql += " AND d.type = ?"
+        params.append(kind)
+    if before is not None:
+        sql += " AND COALESCE(d.date, '') < ?"
+        params.append(before)
+    sql += " ORDER BY vec_distance_cosine(v.embedding, ?) LIMIT ?"
+    params.extend([_pack(vector), int(limit)])
+    return [row["id"] for row in connection.execute(sql, params).fetchall()]
 
 
 def _fts_query(text: str) -> str:

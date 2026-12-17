@@ -63,7 +63,11 @@ def test_reply_prompt_includes_guide_bans_and_examples(connection):
     assert "PARENT POST" in prompt
     assert "the meeting could have been an email" in prompt
     assert "Options requested: 2" in prompt
-    assert "Example 1" in prompt
+    assert "Example 1 (reply):" in prompt
+    assert "Wrote:" not in prompt
+    assert "undated" not in prompt
+    assert "Parent:" in prompt
+    assert "Reply:" in prompt
     assert "engagement bait" not in drafts.options[0]
 
 

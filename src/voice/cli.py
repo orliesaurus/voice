@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--parent-cache",
         type=Path,
         default=None,
-        help="resume file for --fetch-parents (default: data/parent_cache.json)",
+        help="parent cache JSON; applied on its own, or used as the resume file for --fetch-parents (default: data/parent_cache.json)",
     )
     ingest.set_defaults(func=cmd_ingest)
 
@@ -144,6 +144,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         cache = args.parent_cache or Path("data/parent_cache.json")
     elif args.parents:
         fetcher = MapFetcher.from_file(args.parents)
+    if args.parent_cache and not args.fetch_parents:
+        # Apply an existing cache without an X token; no network lookups happen.
+        cache = args.parent_cache
     result = ingest_path(args.path, parent_fetcher=fetcher, parent_cache=cache)
     for warning in result.warnings:
         print(f"warning: {warning}", file=sys.stderr)

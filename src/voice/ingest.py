@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html
 import json
 import os
 import re
@@ -457,7 +458,7 @@ def starts_with_handles(text: str) -> bool:
 
 def normalize_status_text(raw: str) -> str | None:
     """Strip leading @handles and t.co links. None when nothing meaningful is left."""
-    text = _HANDLE_PREFIX.sub("", raw.strip(), count=1).strip()
+    text = _HANDLE_PREFIX.sub("", html.unescape(raw).strip(), count=1).strip()
     lines: list[str] = []
     for line in text.splitlines():
         line = _TCO_LINK.sub("", line)
@@ -613,7 +614,7 @@ def _fill_reply_parents(
             result.unresolved_parents += 1
             continue
         record.parent_id = hit.parent_id
-        record.parent_text = hit.parent_text
+        record.parent_text = html.unescape(hit.parent_text) if hit.parent_text else None
         if not hit.parent_text:
             result.unresolved_parents += 1
 
