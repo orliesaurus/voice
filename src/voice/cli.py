@@ -56,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="fetch missing parents from the X API (needs X_BEARER_TOKEN)",
     )
+    ingest.add_argument(
+        "--parent-cache",
+        type=Path,
+        default=None,
+        help="resume file for --fetch-parents (default: data/parent_cache.json)",
+    )
     ingest.set_defaults(func=cmd_ingest)
 
     index = sub.add_parser("index", help="build the SQLite FTS + vector index")
@@ -132,11 +138,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     fetcher = None
     if args.fetch_parents and args.parents:
         raise ValueError("pass either --fetch-parents or --parents, not both")
+    cache = None
     if args.fetch_parents:
         fetcher = XApiParentFetcher(os.environ.get("X_BEARER_TOKEN", ""))
+        cache = args.parent_cache or Path("data/parent_cache.json")
     elif args.parents:
         fetcher = MapFetcher.from_file(args.parents)
-    result = ingest_path(args.path, parent_fetcher=fetcher)
+    result = ingest_path(args.path, parent_fetcher=fetcher, parent_cache=cache)
     for warning in result.warnings:
         print(f"warning: {warning}", file=sys.stderr)
     if not result.records:
@@ -231,6 +239,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         )
     finally:
         connection.close()
+    if result["skipped_no_parent"]:
+        print(
+            f"skipped {result['skipped_no_parent']} replies with no parent text; "
+            "eval only compares replies whose parent post is known"
+        )
     print(f"held out {result['holdout']} replies dated on or after {result['cutoff']}")
     print(f"comparison: {result['comparison']}")
     print(f"answer key: {result['answer_key']}")
@@ -248,7 +261,10 @@ def cmd_export(args: argparse.Namespace) -> int:
     if counts["skipped_cutoff"]:
         print(f"skipped {counts['skipped_cutoff']} replies dated on or after {args.before}")
     if counts["skipped_no_parent"]:
-        print(f"skipped {counts['skipped_no_parent']} replies with no parent text")
+        print(
+            f"skipped {counts['skipped_no_parent']} replies with no parent text; "
+            "they stay in the index as style examples and are left out of this export"
+        )
     return 0
 
 
@@ -291,6 +307,8 @@ def _ingest_summary(result: IngestResult, output: Path) -> str:
     return (
         f"ingested {len(result.records)} records ({breakdown}) from {result.files} files; "
         f"skipped {result.skipped_retweets} retweets; "
-        f"{result.unresolved_parents} replies missing parent text; "
+        f"skipped {result.skipped_empty} empty or link-only posts; "
+        f"{result.unresolved_parents} replies missing parent text "
+        f"(kept as style examples); "
         f"wrote {output}"
     )

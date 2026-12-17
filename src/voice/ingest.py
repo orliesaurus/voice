@@ -1,4 +1,4 @@
-"""Turn an X archive, a folder, or a zip of writing into normalized records.
+"""Turn an X archive, a tweet CSV, a folder, or a zip of writing into normalized records.
 
 X archive (`data/tweets.js` and `tweets-partN.js`):
   * strip the `window.YTD.tweets... =` prefix and parse the JSON array
@@ -7,18 +7,29 @@ X archive (`data/tweets.js` and `tweets-partN.js`):
     created_at, and in_reply_to_status_id_str
   * copy the parent post text when that post is in the archive
 
+Tweet CSV (header `created_at_utc,id,source,text`):
+  * a row is a reply when the text starts with one or more @handles
+  * there is no parent id, so parent text stays empty unless `--fetch-parents` looks the reply up
+
+Both paths drop `RT @` retweets, strip leading @handles, strip t.co links, and drop rows
+that are empty or only a link afterwards.
+
 Anything still missing can be filled by a ParentFetcher. The X API fetcher is one
-implementation; a JSON file of `{status_id: text}` is the other.
+implementation; a JSON file of `{status_id: text}` is the other. CSV parent lookups
+are cached so a rate limit can be resumed by running the same command again.
 """
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
 import re
 import tempfile
+import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +42,12 @@ from voice.models import Record
 TWITTER_DATE = "%a %b %d %H:%M:%S %z %Y"
 PROSE_SUFFIXES = {".md", ".markdown", ".txt", ".html", ".htm", ".docx", ".pdf"}
 SKIP_DIRS = {"__MACOSX", ".git", ".venv", "node_modules"}
+CSV_COLUMNS = {"created_at_utc", "id", "source", "text"}
+# One or more @handles at the start, the way a reply names who it is answering.
+_HANDLE_PREFIX = re.compile(r"^(?:@[A-Za-z0-9_]+)(?:\s+@[A-Za-z0-9_]+)*(?:\s+|$)")
+_TCO_LINK = re.compile(r"https?://t\.co/\w+", re.IGNORECASE)
+_ONLY_LINK = re.compile(r"^(?:https?://\S+|www\.\S+)$", re.IGNORECASE)
+_MAX_RATE_LIMIT_SLEEP = 20 * 60
 
 _TYPE_ALIASES = {
     "reply": "reply",
@@ -50,10 +67,27 @@ class ParentFetcher(Protocol):
         """Return status id -> parent text. Unknown ids are omitted."""
 
 
+@dataclass(slots=True)
+class ParentHit:
+    """What a reply tweet pointed at. Both fields empty means we looked and found none."""
+
+    parent_id: str | None
+    parent_text: str | None
+
+
+class RateLimited(RuntimeError):
+    """The X API asked us to stop. `resolved` is the lookups finished before the stop."""
+
+    def __init__(self, message: str, resolved: dict[str, ParentHit]) -> None:
+        super().__init__(message)
+        self.resolved = resolved
+
+
 @dataclass
 class IngestResult:
     records: list[Record]
     skipped_retweets: int = 0
+    skipped_empty: int = 0
     unresolved_parents: int = 0
     files: int = 0
     warnings: list[str] = field(default_factory=list)
@@ -82,7 +116,12 @@ class MapFetcher:
 
 
 class XApiParentFetcher:
-    """Fetch parent posts from X API v2 (`GET /2/tweets`). Token stays in the environment."""
+    """Fetch posts from X API v2 (`GET /2/tweets`). Token stays in the environment.
+
+    Requests are batched (100 ids, the API maximum). A 429 waits until the reset
+    time when that wait is short, and otherwise raises RateLimited so the caller
+    can save what it has and resume later.
+    """
 
     def __init__(
         self,
@@ -90,44 +129,128 @@ class XApiParentFetcher:
         *,
         base_url: str = "https://api.x.com",
         client: httpx.Client | None = None,
+        batch_size: int = 100,
+        max_rate_limit_retries: int = 3,
+        sleep: Callable[[float], None] | None = None,
+        now: Callable[[], float] | None = None,
     ) -> None:
         if not token:
             raise RuntimeError("X_BEARER_TOKEN is not set; cannot fetch parent posts")
+        if batch_size < 1 or batch_size > 100:
+            raise ValueError("batch_size must be from 1 to 100")
         self.token = token
         self.base_url = base_url.rstrip("/")
         self._client = client
+        self.batch_size = batch_size
+        self.max_rate_limit_retries = max_rate_limit_retries
+        self._sleep = sleep or time.sleep
+        self._now = now or time.time
+        self._pause_message: str | None = None
+        self.notices: list[str] = []
 
     def fetch(self, status_ids: list[str]) -> dict[str, str]:
+        """Return status id -> text for ids whose post text we could read."""
         found: dict[str, str] = {}
         if not status_ids:
             return found
-        owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=30.0)
         try:
-            for start in range(0, len(status_ids), 100):
-                batch = status_ids[start : start + 100]
-                response = client.get(
-                    f"{self.base_url}/2/tweets",
-                    headers={"Authorization": f"Bearer {self.token}"},
-                    params={"ids": ",".join(batch), "tweet.fields": "text,note_tweet"},
-                )
-                response.raise_for_status()
-                payload = response.json()
+            for payload in self._batches(status_ids, expansions=False):
                 for tweet in payload.get("data", []):
                     text = _api_tweet_text(tweet)
                     tweet_id = str(tweet.get("id") or "")
                     if tweet_id and text:
                         found[tweet_id] = text
+        except RateLimited as exc:
+            # Archive parent ids can be retried next run; keep the texts we have.
+            self.notices.append(str(exc))
+            return found
+        return found
+
+    def lookup_reply_parents(
+        self,
+        reply_ids: list[str],
+        *,
+        on_batch: Callable[[dict[str, ParentHit]], None] | None = None,
+    ) -> dict[str, ParentHit]:
+        """Resolve replied-to posts from the reply tweet ids themselves.
+
+        A hit with empty parent_id and parent_text means the tweet was read and
+        it is not a reply, or the parent is gone. Those ids should not be retried.
+        """
+        resolved: dict[str, ParentHit] = {}
+        if not reply_ids:
+            return resolved
+        try:
+            for payload in self._batches(reply_ids, expansions=True):
+                batch = _parse_reply_parents(payload)
+                resolved.update(batch)
+                if on_batch and batch:
+                    on_batch(batch)
+        except RateLimited as exc:
+            exc.resolved = {**resolved, **exc.resolved}
+            raise
+        return resolved
+
+    def _batches(self, status_ids: list[str], *, expansions: bool):
+        owns_client = self._client is None
+        client = self._client or httpx.Client(timeout=30.0)
+        ordered = list(status_ids)
+        try:
+            for start in range(0, len(ordered), self.batch_size):
+                batch = ordered[start : start + self.batch_size]
+                params = {
+                    "ids": ",".join(batch),
+                    "tweet.fields": "text,note_tweet,referenced_tweets",
+                }
+                if expansions:
+                    params["expansions"] = "referenced_tweets.id"
+                yield self._get_json(client, params)
+                if self._pause_message and start + self.batch_size < len(ordered):
+                    message = self._pause_message
+                    self._pause_message = None
+                    raise RateLimited(message, {})
+                self._pause_message = None
         finally:
             if owns_client:
                 client.close()
-        return found
+
+    def _get_json(self, client: httpx.Client, params: dict[str, str]) -> dict:
+        waits = 0
+        while True:
+            response = client.get(
+                f"{self.base_url}/2/tweets",
+                headers={"Authorization": f"Bearer {self.token}"},
+                params=params,
+            )
+            if response.status_code == 429:
+                delay = _rate_limit_delay(response, now=self._now)
+                if waits >= self.max_rate_limit_retries or delay > _MAX_RATE_LIMIT_SLEEP:
+                    raise RateLimited(
+                        f"X API rate limit reached (retry in {int(delay)}s)",
+                        {},
+                    )
+                waits += 1
+                self._sleep(delay)
+                continue
+            if response.status_code >= 400:
+                detail = response.text[:300]
+                raise RuntimeError(f"X API request failed ({response.status_code}): {detail}")
+            remaining = response.headers.get("x-rate-limit-remaining")
+            payload = response.json()
+            if remaining == "0":
+                delay = _rate_limit_delay(response, now=self._now)
+                if delay <= _MAX_RATE_LIMIT_SLEEP:
+                    self._sleep(delay)
+                else:
+                    self._pause_message = f"X API rate limit reached (retry in {int(delay)}s)"
+            return payload
 
 
 def ingest_path(
     path: Path,
     *,
     parent_fetcher: ParentFetcher | None = None,
+    parent_cache: Path | None = None,
 ) -> IngestResult:
     """Ingest a file, directory, or zip. Returns records; does not write them."""
     path = path.expanduser().resolve()
@@ -137,10 +260,25 @@ def ingest_path(
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)
             _safe_extract(path, dest)
-            return _ingest_files(_walk_files(dest), root=dest, parent_fetcher=parent_fetcher)
+            return _ingest_files(
+                _walk_files(dest),
+                root=dest,
+                parent_fetcher=parent_fetcher,
+                parent_cache=parent_cache,
+            )
     if path.is_file():
-        return _ingest_files([path], root=path.parent, parent_fetcher=parent_fetcher)
-    return _ingest_files(_walk_files(path), root=path, parent_fetcher=parent_fetcher)
+        return _ingest_files(
+            [path],
+            root=path.parent,
+            parent_fetcher=parent_fetcher,
+            parent_cache=parent_cache,
+        )
+    return _ingest_files(
+        _walk_files(path),
+        root=path,
+        parent_fetcher=parent_fetcher,
+        parent_cache=parent_cache,
+    )
 
 
 def parse_date(value: str | None) -> str | None:
@@ -173,11 +311,18 @@ def _ingest_files(
     *,
     root: Path,
     parent_fetcher: ParentFetcher | None,
+    parent_cache: Path | None = None,
 ) -> IngestResult:
     result = IngestResult(records=[])
     archives = [path for path in files if _is_tweet_archive(path)]
+    spreadsheets = [path for path in files if _is_tweet_csv(path)]
     prose = [path for path in files if path.suffix.lower() in PROSE_SUFFIXES]
-    result.files = len(archives) + len(prose)
+    result.files = len(archives) + len(spreadsheets) + len(prose)
+    for path in files:
+        if path.suffix.lower() == ".csv" and path not in spreadsheets:
+            result.warnings.append(
+                f"{_relative(path, root)}: csv header is not a tweet export, skipped"
+            )
     tweets: list[tuple[dict, str]] = []
     for path in archives:
         source = _relative(path, root)
@@ -192,6 +337,14 @@ def _ingest_files(
                 continue
             tweets.append((unwrap_tweet(entry), source))
     result.records.extend(_records_from_tweets(tweets, parent_fetcher, result))
+    for note in getattr(parent_fetcher, "notices", []):
+        result.warnings.append(str(note))
+    for path in spreadsheets:
+        source = _relative(path, root)
+        try:
+            result.records.extend(_records_from_csv(path, source, result))
+        except (OSError, csv.Error, UnicodeError) as exc:
+            result.warnings.append(f"{source}: {exc}")
     for path in prose:
         source = _relative(path, root)
         try:
@@ -204,6 +357,7 @@ def _ingest_files(
             continue
         result.records.append(record)
     result.records = _dedupe(result.records, result.warnings)
+    _fill_reply_parents(result, parent_fetcher, parent_cache)
     return result
 
 
@@ -218,10 +372,14 @@ def _records_from_tweets(
         if is_retweet(tweet):
             result.skipped_retweets += 1
             continue
-        text = extract_tweet_text(tweet)
+        raw = extract_tweet_text(tweet)
+        text = normalize_status_text(raw)
         status_id = str(tweet.get("id_str") or tweet.get("id") or "").strip()
-        if not text or not status_id:
-            result.warnings.append(f"{source}: tweet missing id or text, skipped")
+        if not status_id:
+            result.warnings.append(f"{source}: tweet missing id, skipped")
+            continue
+        if not text:
+            result.skipped_empty += 1
             continue
         by_id.setdefault(status_id, text)
         kept.append((tweet, source))
@@ -256,7 +414,9 @@ def _records_from_tweets(
             if not parent_text:
                 result.unresolved_parents += 1
                 parent_text = None
-        kind = "reply" if parent_id else "post"
+        # Archive replies are marked by in_reply_to. A leading @handle is the same
+        # signal the CSV export has, so a mention-reply without that field still counts.
+        kind = "reply" if parent_id or starts_with_handles(extract_tweet_text(tweet)) else "post"
         records.append(
             Record(
                 id=f"x:{status_id}",
@@ -286,6 +446,29 @@ def unwrap_tweet(entry: dict) -> dict:
             continue
         return current
     return current if isinstance(current, dict) else {}
+
+
+def starts_with_handles(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or stripped.startswith("RT @"):
+        return False
+    return _HANDLE_PREFIX.match(stripped) is not None
+
+
+def normalize_status_text(raw: str) -> str | None:
+    """Strip leading @handles and t.co links. None when nothing meaningful is left."""
+    text = _HANDLE_PREFIX.sub("", raw.strip(), count=1).strip()
+    lines: list[str] = []
+    for line in text.splitlines():
+        line = _TCO_LINK.sub("", line)
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        if not line or _ONLY_LINK.match(line):
+            continue
+        lines.append(line)
+    cleaned = "\n".join(lines).strip()
+    if not cleaned:
+        return None
+    return cleaned
 
 
 def is_retweet(tweet: dict) -> bool:
@@ -343,6 +526,193 @@ def _load_tweets_js(path: Path) -> list:
     if not isinstance(data, list):
         raise ValueError(f"{path.name}: expected a JSON array of tweets")
     return data
+
+
+def _records_from_csv(path: Path, source: str, result: IngestResult) -> list[Record]:
+    records: list[Record] = []
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        names = {(name or "").strip() for name in (reader.fieldnames or [])}
+        if not CSV_COLUMNS.issubset(names):
+            result.warnings.append(f"{source}: csv header is not a tweet export, skipped")
+            return []
+        for row in reader:
+            raw = (row.get("text") or "").strip()
+            status_id = (row.get("id") or "").strip()
+            if not status_id:
+                result.warnings.append(f"{source}: csv row missing id, skipped")
+                continue
+            if raw.startswith("RT @"):
+                result.skipped_retweets += 1
+                continue
+            is_reply = starts_with_handles(raw)
+            text = normalize_status_text(raw)
+            if not text:
+                result.skipped_empty += 1
+                continue
+            origin = (row.get("source") or "").strip() or None
+            records.append(
+                Record(
+                    id=f"x:{status_id}",
+                    type="reply" if is_reply else "post",
+                    date=parse_date(row.get("created_at_utc")),
+                    length=len(text),
+                    source=source,
+                    text=text,
+                    origin=origin,
+                )
+            )
+    return records
+
+
+def _fill_reply_parents(
+    result: IngestResult,
+    parent_fetcher: ParentFetcher | None,
+    parent_cache: Path | None,
+) -> None:
+    """Look up CSV replies by their own tweet id. Archive replies already have a parent id."""
+    pending: list[str] = []
+    by_status: dict[str, Record] = {}
+    for record in result.records:
+        if record.type != "reply" or record.parent_text or record.parent_id:
+            continue
+        if not record.id.startswith("x:"):
+            continue
+        status_id = record.id[2:]
+        by_status[status_id] = record
+        pending.append(status_id)
+    if not pending:
+        return
+    cache = _load_parent_cache(parent_cache) if parent_cache else {}
+    still_needed = [status_id for status_id in pending if status_id not in cache]
+    lookup = getattr(parent_fetcher, "lookup_reply_parents", None)
+    if lookup and still_needed:
+
+        def remember(batch: dict[str, ParentHit]) -> None:
+            cache.update(batch)
+            if parent_cache:
+                _save_parent_cache(parent_cache, cache)
+
+        try:
+            found = lookup(still_needed, on_batch=remember)
+            cache.update(found)
+        except RateLimited as exc:
+            cache.update(exc.resolved)
+            left = len([status_id for status_id in still_needed if status_id not in cache])
+            where = f" Cache: {parent_cache}." if parent_cache else ""
+            result.warnings.append(
+                f"{exc} {left} reply lookups left; re-run with --fetch-parents to continue.{where}"
+            )
+        except Exception as exc:
+            result.warnings.append(f"parent fetch failed: {exc}")
+        if parent_cache:
+            _save_parent_cache(parent_cache, cache)
+    for status_id, record in by_status.items():
+        hit = cache.get(status_id)
+        if hit is None:
+            result.unresolved_parents += 1
+            continue
+        record.parent_id = hit.parent_id
+        record.parent_text = hit.parent_text
+        if not hit.parent_text:
+            result.unresolved_parents += 1
+
+
+def _load_parent_cache(path: Path) -> dict[str, ParentHit]:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must be a JSON object of reply id -> parent")
+    loaded: dict[str, ParentHit] = {}
+    for key, value in data.items():
+        if not isinstance(value, dict):
+            continue
+        parent_id = value.get("parent_id")
+        parent_text = value.get("parent_text")
+        loaded[str(key)] = ParentHit(
+            parent_id=str(parent_id) if parent_id else None,
+            parent_text=str(parent_text) if parent_text else None,
+        )
+    return loaded
+
+
+def _save_parent_cache(path: Path, cache: dict[str, ParentHit]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        key: {"parent_id": hit.parent_id, "parent_text": hit.parent_text}
+        for key, hit in sorted(cache.items())
+    }
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def _parse_reply_parents(payload: dict) -> dict[str, ParentHit]:
+    included: dict[str, str] = {}
+    includes = payload.get("includes") or {}
+    for tweet in includes.get("tweets") or []:
+        if not isinstance(tweet, dict):
+            continue
+        tweet_id = str(tweet.get("id") or "")
+        text = _api_tweet_text(tweet)
+        if tweet_id and text:
+            included[tweet_id] = text
+    found: dict[str, ParentHit] = {}
+    for tweet in payload.get("data") or []:
+        if not isinstance(tweet, dict):
+            continue
+        reply_id = str(tweet.get("id") or "")
+        if not reply_id:
+            continue
+        parent_id = _replied_to_id(tweet)
+        parent_text = included.get(parent_id) if parent_id else None
+        found[reply_id] = ParentHit(parent_id, parent_text)
+    for error in payload.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        missing = str(error.get("resource_id") or error.get("value") or "")
+        if missing and missing not in found:
+            found[missing] = ParentHit(None, None)
+    return found
+
+
+def _replied_to_id(tweet: dict) -> str | None:
+    for reference in tweet.get("referenced_tweets") or []:
+        if not isinstance(reference, dict):
+            continue
+        if reference.get("type") == "replied_to" and reference.get("id"):
+            return str(reference["id"])
+    return None
+
+
+def _rate_limit_delay(response: httpx.Response, *, now: Callable[[], float]) -> float:
+    retry_after = response.headers.get("retry-after")
+    if retry_after:
+        try:
+            return max(1.0, float(retry_after))
+        except ValueError:
+            pass
+    reset = response.headers.get("x-rate-limit-reset")
+    if reset:
+        try:
+            return max(1.0, float(reset) - now() + 1.0)
+        except ValueError:
+            pass
+    return 15.0 * 60
+
+
+def _is_tweet_csv(path: Path) -> bool:
+    if path.suffix.lower() != ".csv":
+        return False
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            header = next(csv.reader(handle), None)
+    except (OSError, UnicodeError, csv.Error):
+        return False
+    if not header:
+        return False
+    return CSV_COLUMNS.issubset({cell.strip() for cell in header})
 
 
 def _is_tweet_archive(path: Path) -> bool:

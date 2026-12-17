@@ -63,6 +63,7 @@ def test_eval_writes_a_blind_comparison_and_a_separate_key(tmp_path: Path, index
         connection.close()
 
     assert first["holdout"] == 2
+    assert first["skipped_no_parent"] >= 1
     assert first["cutoff"].startswith("2024-05-01")
     assert [item["record_id"] for item in first["items"]] == [
         item["record_id"] for item in again["items"]

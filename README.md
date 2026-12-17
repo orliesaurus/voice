@@ -22,7 +22,7 @@ VOICE_LLM_MODEL=llama3.1
 
 ## Use
 
-Put an X archive export (the folder or zip that contains `data/tweets.js`) or a folder of notes through the pipeline:
+Put an X archive (the folder or zip that contains `data/tweets.js`), a tweet CSV export, or a folder of notes through the pipeline:
 
 ```bash
 uv run voice ingest /path/to/archive -o data/corpus.jsonl --fetch-parents
@@ -53,6 +53,7 @@ You still need an LLM for `style`, `write`, and `eval`.
 `voice ingest PATH` reads a file, a directory, or a zip and writes JSONL.
 
 - X archive files named `tweets*.js`: strip the `window.YTD.tweets... =` prefix, drop retweets, keep `full_text`, `created_at`, and `in_reply_to_status_id_str`. When the archive includes a longer `note_tweet`, that text is stored instead, because `full_text` is the truncated copy. If the parent tweet is in the archive, its text is stored on the reply. Anything still missing can be filled with `--parents ids.json` (a JSON object of status id → text) or `--fetch-parents` (`X_BEARER_TOKEN`, `GET /2/tweets`).
+- A tweet CSV whose header contains `created_at_utc`, `id`, `source`, and `text`, either as a `.csv` file or inside a zip. Quoted fields may contain commas and newlines. A row is a reply when the text starts with one or more `@handles`; those handles are removed. The CSV has no parent id, so `parent_text` stays empty unless you pass `--fetch-parents`. That looks up each reply by its own tweet id (`referenced_tweets` of type `replied_to`, plus the expanded parent). Requests go out 100 ids at a time. A 429 waits out a normal 15-minute window, and a longer freeze stops the command after writing `data/parent_cache.json`. Run the same `voice ingest ... --fetch-parents` again to continue. The `source` column (`Timeline`, or whatever else is there) is stored as `origin`. Replies that never get a parent stay in the index as style examples.
 - `.md`, `.txt`, `.html`, `.docx`, and `.pdf` are read too. Docx uses paragraphs and table cells. Optional frontmatter on text files:
 
 ```yaml
@@ -65,7 +66,9 @@ parent_text: the post being answered
 
 Without frontmatter, a `parent_text` makes a reply, a heading or a long piece makes an essay, and a short piece makes a post.
 
-Every record has `type` (`reply`, `post`, `essay`, `other`), `date`, `length` (characters), `source`, `text`, and `parent_text`.
+Tweet text from the archive and the CSV drops a leading `RT @` retweet, strips leading `@handles`, strips `t.co` links, and skips the row when nothing is left or the remainder is only a link.
+
+Every record has `type` (`reply`, `post`, `essay`, `other`), `date`, `length` (characters), `source` (where the file came from), `origin` (the CSV `source` column, when there is one), `text`, and `parent_text`.
 
 `voice index CORPUS` rebuilds one SQLite file (`data/voice.db` by default) with the records, an FTS5 index (porter tokenizer), and a sqlite-vec index. Search merges the two lists with reciprocal rank fusion (k = 60) and can filter by type. Replies are embedded with their parent post, because that is what a new reply is queried by. `--embedder hash` is a token-hashing stand-in for tests. Do not query a hash index with the fastembed model, or the reverse. Re-run `voice index` if you switch.
 
@@ -73,9 +76,9 @@ Every record has `type` (`reply`, `post`, `essay`, `other`), `date`, `length` (c
 
 `voice write` takes 5–10 nearest examples of the same format, then prompts the model with the style guide, those examples, and the never-write list. It prints N options separated by a line of `---`. A reply needs `--parent`. A post or essay needs `--topic`. `--examples` must be from 5 to 10; a smaller corpus simply returns fewer.
 
-`voice eval` holds out the most recent dated replies that have parent text, leaving at least one older reply in the pool. It drafts one reply per parent using only older records, then writes `eval/comparison.md` (parent, then A and B, shuffled) and `eval/answer_key.json` (which letter is the real reply). The style guide on disk is used as-is. It is not regenerated from the train split, so if you built it on the full corpus it can reflect held-out writing. For a stricter check, write the guide from an older export first.
+`voice eval` holds out the most recent dated replies that have parent text, leaving at least one older reply in the pool. Replies with no parent text are skipped, and the command says how many. It drafts one reply per parent using only older records, then writes `eval/comparison.md` (parent, then A and B, shuffled) and `eval/answer_key.json` (which letter is the real reply). The style guide on disk is used as-is. It is not regenerated from the train split, so if you built it on the full corpus it can reflect held-out writing. For a stricter check, write the guide from an older export first.
 
-`voice export-pairs` writes JSONL shaped for a later LoRA. Replies with no parent text are skipped. `--before` drops replies dated on or after an ISO timestamp (the cutoff `voice eval` prints), so the holdout stays out of a training file. Undated replies are kept.
+`voice export-pairs` writes JSONL shaped for a later LoRA. Replies with no parent text are skipped and counted; they remain in the index as style examples. `--before` drops replies dated on or after an ISO timestamp (the cutoff `voice eval` prints), so the holdout stays out of a training file. Undated replies are kept.
 
 ```json
 {"prompt": "the parent post", "completion": "the real reply", "id": "x:1", "date": "2024-01-03T12:00:00+00:00", "source": "data/tweets.js"}

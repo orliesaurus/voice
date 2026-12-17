@@ -20,6 +20,7 @@ class Record:
     text: str
     parent_text: str | None = None
     parent_id: str | None = None
+    origin: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -38,6 +39,7 @@ class Record:
             text=str(data["text"]),
             parent_text=data.get("parent_text") or None,
             parent_id=(str(data["parent_id"]) if data.get("parent_id") else None),
+            origin=data.get("origin") or None,
         )
 
 

@@ -31,7 +31,11 @@ def holdout_replies(records: list[Record], holdout_n: int) -> tuple[list[Record]
         key=lambda record: (record.date or "", record.id),
     )
     if len(replies) < 2:
-        raise ValueError("need at least two dated replies with parent text for a time holdout")
+        skipped = _parentless_reply_count(records)
+        raise ValueError(
+            "need at least two dated replies with parent text for a time holdout "
+            f"({skipped} replies have no parent text and were skipped)"
+        )
     count = min(holdout_n, len(replies) - 1)
     held = replies[-count:]
     cutoff = held[0].date
@@ -53,6 +57,7 @@ def run_eval(
     temperature: float = 0.7,
 ) -> dict:
     records = load_records(connection)
+    skipped_no_parent = _parentless_reply_count(records)
     held, cutoff = holdout_replies(records, holdout_n)
     excluded = {record.id for record in held}
     rng = random.Random(seed)
@@ -114,10 +119,15 @@ def run_eval(
         "seed": seed,
         "cutoff": cutoff,
         "holdout": len(items),
+        "skipped_no_parent": skipped_no_parent,
         "items": items,
     }
     answer_key.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return {"comparison": comparison, "answer_key": answer_key, **payload}
+
+
+def _parentless_reply_count(records: list[Record]) -> int:
+    return sum(1 for record in records if record.type == "reply" and not record.parent_text)
 
 
 def _quote(text: str) -> str:

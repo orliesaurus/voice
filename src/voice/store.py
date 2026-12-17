@@ -94,7 +94,7 @@ def index_corpus(corpus: Path, db_path: Path, embedder: Embedder) -> int:
 def load_records(connection: sqlite3.Connection) -> list[Record]:
     rows = connection.execute(
         """
-        SELECT id, type, date, length, source, text, parent_text, parent_id
+        SELECT id, type, date, length, source, text, parent_text, parent_id, origin
         FROM documents
         ORDER BY date IS NULL, date, id
         """
@@ -140,7 +140,7 @@ def search(
 def get_record(connection: sqlite3.Connection, doc_id: str) -> Record | None:
     row = connection.execute(
         """
-        SELECT id, type, date, length, source, text, parent_text, parent_id
+        SELECT id, type, date, length, source, text, parent_text, parent_id, origin
         FROM documents WHERE id = ?
         """,
         (doc_id,),
@@ -197,7 +197,8 @@ def _build(connection: sqlite3.Connection, records: list[Record], embedder: Embe
             source TEXT NOT NULL,
             text TEXT NOT NULL,
             parent_text TEXT,
-            parent_id TEXT
+            parent_id TEXT,
+            origin TEXT
         )
         """
     )
@@ -235,8 +236,8 @@ def _build(connection: sqlite3.Connection, records: list[Record], embedder: Embe
             )
         cursor = connection.execute(
             """
-            INSERT INTO documents (id, type, date, length, source, text, parent_text, parent_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO documents (id, type, date, length, source, text, parent_text, parent_id, origin)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.id,
@@ -247,6 +248,7 @@ def _build(connection: sqlite3.Connection, records: list[Record], embedder: Embe
                 record.text,
                 record.parent_text,
                 record.parent_id,
+                record.origin,
             ),
         )
         rowid = cursor.lastrowid
@@ -389,6 +391,7 @@ def _row_to_record(row: sqlite3.Row) -> Record:
         text=row["text"],
         parent_text=row["parent_text"] or None,
         parent_id=row["parent_id"] or None,
+        origin=row["origin"] or None,
     )
 
 

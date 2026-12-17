@@ -18,19 +18,20 @@ def export_pairs(
 ) -> dict[str, int]:
     """Write JSONL with `prompt` (parent) and `completion` (the real reply).
 
-    `before` drops replies dated on or after that ISO timestamp, which is how you
-    keep a time holdout out of a future training file. Undated replies are kept.
+    Replies with no parent text are skipped first, so they are reported as missing
+    a parent rather than as part of the time cutoff. `before` then drops replies
+    dated on or after that ISO timestamp. Undated replies that have a parent are kept.
     """
     replies = [record for record in load_records(connection) if record.type == "reply"]
     kept: list[Record] = []
     skipped_cutoff = 0
     skipped_no_parent = 0
     for record in replies:
-        if before is not None and record.date is not None and record.date >= before:
-            skipped_cutoff += 1
-            continue
         if not record.parent_text or not record.text.strip():
             skipped_no_parent += 1
+            continue
+        if before is not None and record.date is not None and record.date >= before:
+            skipped_cutoff += 1
             continue
         kept.append(record)
     path.parent.mkdir(parents=True, exist_ok=True)

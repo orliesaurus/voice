@@ -21,7 +21,9 @@ def _by_id(result):
 
 
 def test_x_archive_normalizes_replies_and_drops_retweets(fixtures: Path):
-    result = ingest_path(fixtures, parent_fetcher=MapFetcher.from_file(fixtures / "parents.json"))
+    result = ingest_path(
+        fixtures / "archive", parent_fetcher=MapFetcher.from_file(fixtures / "parents.json")
+    )
     records = _by_id(result)
 
     assert result.skipped_retweets == 2
@@ -176,6 +178,27 @@ def test_parse_date_formats():
 def test_missing_path(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
         ingest_path(tmp_path / "nope")
+
+
+def test_archive_strips_handles_and_tco_links(tmp_path: Path):
+    archive = tmp_path / "tweets.js"
+    archive.write_text(
+        "window.YTD.tweets.part0 = ["
+        '{"tweet": {"retweeted": false, "id_str": "50",'
+        ' "created_at": "Mon Jan 01 12:00:00 +0000 2024",'
+        ' "full_text": "@someone only the punchline https://t.co/zzzz",'
+        ' "in_reply_to_status_id_str": "49"}},'
+        '{"tweet": {"retweeted": false, "id_str": "51",'
+        ' "created_at": "Mon Jan 01 13:00:00 +0000 2024",'
+        ' "full_text": "https://t.co/onlylink"}}]',
+        encoding="utf-8",
+    )
+    result = ingest_path(archive)
+    records = _by_id(result)
+    assert records["x:50"].text == "only the punchline"
+    assert records["x:50"].type == "reply"
+    assert "x:51" not in records
+    assert result.skipped_empty == 1
 
 
 def _write_pdf(path: Path, text: str) -> None:
