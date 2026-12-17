@@ -13,7 +13,7 @@ uv sync
 cp .env.example .env
 ```
 
-`VOICE_LLM_BASE_URL`, `VOICE_LLM_API_KEY`, and `VOICE_LLM_MODEL` point at any server that implements `POST /v1/chat/completions`. A key is required when the base URL is `api.openai.com`. A local server such as Ollama can leave the key empty:
+Replies default to [OpenRouter](https://openrouter.ai) model `deepseek/deepseek-v4.1-flash-1214`, with reasoning turned off (`"reasoning": {"enabled": false}`), which keeps them fast and cheap. `--reasoning` turns it on. `--no-reasoning` forces it off. Any other OpenAI-compatible `POST /v1/chat/completions` server still works if you change the env vars. A key is required for OpenRouter and `api.openai.com`. A local server such as Ollama can leave the key empty:
 
 ```bash
 VOICE_LLM_BASE_URL=http://127.0.0.1:11434/v1
@@ -74,7 +74,11 @@ Every record has `type` (`reply`, `post`, `essay`, `other`), `date`, `length` (c
 
 `voice style` samples the corpus across types and time and asks the model for `style_guide.md`: sentence length, vocabulary, openings and closings, humor, recurring opinions, and a `## Never write` bullet list. Edit that file. The command will not overwrite it unless you pass `--force`.
 
-`voice write` takes 5–10 nearest examples of the same format, then prompts the model with the style guide, those examples, and the never-write list. It prints N options separated by a line of `---`. A reply needs `--parent`. A post or essay needs `--topic`. `--examples` must be from 5 to 10; a smaller corpus simply returns fewer.
+`voice write` prints N options separated by a line of `---`. A reply needs `--parent`. A post or essay needs `--topic`.
+
+Replies use a multi-turn prompt by default (`--mode multiturn`). The system message is three sentences. After it, a fixed prefix of real parent → reply pairs is sent as alternating user and assistant turns, then a few similar pairs retrieved for this parent, then the parent you are answering. The prefix is the same on every call (so OpenRouter can cache it): up to 144 pairs, stratified into short (4 words or fewer), mid (5–12), and long (more than 12) in the same proportions as the corpus. If fewer paired replies exist, it uses all of them. The retrieved tail defaults to 6 (`--retrieved`) and does not repeat the prefix. `--mode single` is the older one-prompt path: the style guide, the never-write list, and 5–10 nearest examples (`--examples`). Posts and essays always use that single prompt. If a reply has no parent-paired examples at all, generation falls back to single-turn.
+
+Generated replies then pass through a small cleanup (`depolish_regex`) unless you pass `--no-depolish`. It strips wrapping quotes, drops a repeated line, turns em and en dashes into ` - `, removes a trailing `lol` when at least three other words remain (`lmao` stays), and drops a single trailing period on a one-sentence reply. Ellipses and multi-sentence replies keep their periods.
 
 `voice eval` holds out the most recent dated replies that have parent text, leaving at least one older reply in the pool. Replies with no parent text are skipped, and the command says how many. It drafts one reply per parent using only older records, then writes `eval/comparison.md` (parent, then A and B, shuffled) and `eval/answer_key.json` (which letter is the real reply). The style guide on disk is used as-is. It is not regenerated from the train split, so if you built it on the full corpus it can reflect held-out writing. For a stricter check, write the guide from an older export first.
 

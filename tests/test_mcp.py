@@ -16,8 +16,19 @@ from voice.store import index_corpus
 
 
 class FakeLLM:
-    def complete(self, system: str, user: str, *, temperature: float = 0.7) -> str:
-        assert "NEVER WRITE" in user
+    def complete(
+        self,
+        system: str,
+        user: str = "",
+        *,
+        temperature: float = 0.7,
+        messages: list | None = None,
+        reasoning: bool | None = None,
+    ) -> str:
+        text = user
+        if messages:
+            text = "\n".join(message.get("content", "") for message in messages)
+        assert text.strip()
         return "mcp draft one\n---\nmcp draft two"
 
 

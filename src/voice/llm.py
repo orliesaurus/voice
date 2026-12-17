@@ -9,12 +9,23 @@ from typing import Protocol
 
 import httpx
 
-DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+# OpenRouter's flash model. Reasoning is off unless a caller turns it on.
+DEEPSEEK_FLASH = DEFAULT_MODEL
+_KEYED_HOSTS = ("api.openai.com", "openrouter.ai")
 
 
 class LLM(Protocol):
-    def complete(self, system: str, user: str, *, temperature: float = 0.7) -> str:
+    def complete(
+        self,
+        system: str,
+        user: str = "",
+        *,
+        temperature: float = 0.7,
+        messages: list[dict[str, str]] | None = None,
+        reasoning: bool | None = None,
+    ) -> str:
         """Return the assistant message text."""
 
 
@@ -29,7 +40,7 @@ class LLMSettings:
         base_url = os.environ.get("VOICE_LLM_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
         api_key = os.environ.get("VOICE_LLM_API_KEY", "")
         model = os.environ.get("VOICE_LLM_MODEL", DEFAULT_MODEL)
-        if not api_key and "api.openai.com" in base_url:
+        if not api_key and any(host in base_url for host in _KEYED_HOSTS):
             raise RuntimeError(
                 "VOICE_LLM_API_KEY is not set. Copy .env.example to .env and add a key, "
                 "or point VOICE_LLM_BASE_URL at a local OpenAI-compatible server."
@@ -51,18 +62,33 @@ class OpenAICompatible:
         self.timeout = timeout
         self.transport = transport
 
-    def complete(self, system: str, user: str, *, temperature: float = 0.7) -> str:
+    def complete(
+        self,
+        system: str,
+        user: str = "",
+        *,
+        temperature: float = 0.7,
+        messages: list[dict[str, str]] | None = None,
+        reasoning: bool | None = None,
+    ) -> str:
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key:
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
-        payload = {
+        payload: dict = {
             "model": self.settings.model,
             "temperature": temperature,
-            "messages": [
+            "messages": messages
+            if messages is not None
+            else [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         }
+        enabled = reasoning
+        if enabled is None and self.settings.model == DEEPSEEK_FLASH:
+            enabled = False
+        if enabled is not None:
+            payload["reasoning"] = {"enabled": enabled}
         url = f"{self.settings.base_url}/chat/completions"
         with httpx.Client(timeout=self.timeout, transport=self.transport) as client:
             response = client.post(url, headers=headers, json=payload)

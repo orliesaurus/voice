@@ -26,7 +26,15 @@ class FakeLLM:
         self.systems: list[str] = []
         self.users: list[str] = []
 
-    def complete(self, system: str, user: str, *, temperature: float = 0.7) -> str:
+    def complete(
+        self,
+        system: str,
+        user: str = "",
+        *,
+        temperature: float = 0.7,
+        messages: list | None = None,
+        reasoning: bool | None = None,
+    ) -> str:
         self.systems.append(system)
         self.users.append(user)
         return "A short reply."
@@ -172,6 +180,7 @@ def test_reply_drafts_lead_with_parent_pairs(tmp_path: Path):
             parent="cardboard moon over the harbor tonight",
             n=1,
             examples=5,
+            mode="single",
         )
     finally:
         connection.close()

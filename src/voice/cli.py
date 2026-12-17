@@ -18,6 +18,39 @@ from voice.store import connect, index_corpus, load_records, read_meta
 from voice.style import never_write_items, read_style_guide, write_style_guide
 
 
+def _add_generation_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mode",
+        choices=("multiturn", "single"),
+        default="multiturn",
+        help="reply prompts: chat history of real pairs, or one big prompt",
+    )
+    parser.add_argument(
+        "--prefix",
+        type=int,
+        default=144,
+        help="fixed parent/reply pairs at the start of a multi-turn prompt",
+    )
+    parser.add_argument(
+        "--retrieved",
+        type=int,
+        default=6,
+        help="extra similar parent/reply pairs after the fixed prefix",
+    )
+    parser.add_argument(
+        "--reasoning",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="OpenRouter reasoning (default off for DeepSeek v4.1 Flash)",
+    )
+    parser.add_argument(
+        "--depolish",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="clean generated replies (quotes, duplicate lines, dashes, filler lol)",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     parser = build_parser()
@@ -103,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--db", type=Path, default=None)
     write.add_argument("--style-guide", type=Path, default=None)
     write.add_argument("--verbose", action="store_true", help="print which examples were retrieved")
+    _add_generation_flags(write)
     write.set_defaults(func=cmd_write)
 
     evaluate = sub.add_parser("eval", help="blind side-by-side of recent real replies vs drafts")
@@ -117,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     evaluate.add_argument("--db", type=Path, default=None)
     evaluate.add_argument("--style-guide", type=Path, default=None)
+    _add_generation_flags(evaluate)
     evaluate.set_defaults(func=cmd_eval)
 
     export = sub.add_parser("export-pairs", help="write prompt/completion JSONL for a later LoRA")
@@ -205,10 +240,15 @@ def cmd_write(args: argparse.Namespace) -> int:
             n=args.n,
             examples=args.examples,
             temperature=args.temperature,
+            mode=args.mode,
+            prefix_size=args.prefix,
+            retrieved=args.retrieved,
+            depolish=args.depolish,
+            reasoning=args.reasoning,
         )
     finally:
         connection.close()
-    if len(drafts.examples) < args.examples:
+    if args.mode == "single" and len(drafts.examples) < args.examples:
         print(
             f"warning: only {len(drafts.examples)} similar examples (wanted {args.examples})",
             file=sys.stderr,
@@ -239,6 +279,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
             examples=args.examples,
             seed=args.seed,
             temperature=args.temperature,
+            mode=args.mode,
+            prefix_size=args.prefix,
+            retrieved=args.retrieved,
+            depolish=args.depolish,
+            reasoning=args.reasoning,
         )
     finally:
         connection.close()

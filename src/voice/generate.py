@@ -7,8 +7,10 @@ import sqlite3
 from dataclasses import dataclass
 
 from voice import AUTHOR, HANDLE
+from voice.fewshot import select_multiturn_examples
 from voice.llm import LLM
 from voice.models import Record
+from voice.polish import depolish_regex
 from voice.store import Embedder, search
 from voice.style import never_write_items
 
@@ -43,6 +45,13 @@ REPLY_RULES = (
 )
 
 
+MULTITURN_SYSTEM = (
+    f"You write replies as {AUTHOR} (@{HANDLE}). "
+    "Each user message is someone else's post, and the following assistant message is his real reply. "
+    "Answer only the last post, in that voice, and add nothing else."
+)
+
+
 @dataclass(slots=True)
 class Drafts:
     options: list[str]
@@ -70,13 +79,104 @@ def generate_drafts(
     temperature: float = 0.8,
     before: str | None = None,
     exclude_ids: set[str] | None = None,
+    mode: str = "multiturn",
+    prefix_size: int = 144,
+    retrieved: int = 6,
+    depolish: bool = True,
+    reasoning: bool | None = None,
 ) -> Drafts:
     kind = normalize_format(format)
-    _check_request(kind, topic, parent, n, examples)
+    mode = _normalize_mode(mode)
+    if mode == "single" or kind != "reply":
+        _check_request(kind, topic, parent, n, examples)
+    else:
+        _check_counts(n=n, retrieved=retrieved, prefix_size=prefix_size)
+        if kind == "reply" and not (parent and parent.strip()):
+            raise ValueError("a reply needs the parent post text")
     query = parent if kind == "reply" else (topic or "")
+    use_multiturn = mode == "multiturn" and kind == "reply"
+    prefix: list[Record] = []
+    tail: list[Record] = []
+    if use_multiturn:
+        prefix, tail = select_multiturn_examples(
+            connection,
+            embedder,
+            query,
+            prefix_size=prefix_size,
+            retrieved=retrieved,
+            before=before,
+            exclude_ids=exclude_ids,
+        )
+        if not prefix and not tail:
+            use_multiturn = False
+    if use_multiturn:
+        messages = build_multiturn_messages(prefix, tail, parent or "", n)
+        raw = llm.complete(
+            "",
+            "",
+            temperature=temperature,
+            messages=messages,
+            reasoning=reasoning,
+        )
+        chosen = prefix + tail
+    else:
+        chosen = _single_turn_examples(
+            connection,
+            embedder,
+            query,
+            kind=kind,
+            examples=examples,
+            before=before,
+            exclude_ids=exclude_ids,
+        )
+        system, user = build_prompt(
+            style_guide=style_guide,
+            kind=kind,
+            topic=topic,
+            parent=parent,
+            n=n,
+            examples=chosen,
+        )
+        raw = llm.complete(system, user, temperature=temperature, reasoning=reasoning)
+    options = parse_options(raw)[:n]
+    if depolish and kind == "reply":
+        options = [depolish_regex(option) for option in options]
+        options = [option for option in options if option.strip()]
+    if not options:
+        raise RuntimeError("the model returned no draft text")
+    return Drafts(options=options, examples=chosen)
+
+
+def build_multiturn_messages(
+    prefix: list[Record],
+    retrieved: list[Record],
+    target: str,
+    n: int,
+) -> list[dict[str, str]]:
+    """System, then parent/reply turns, then the post to answer."""
+    messages: list[dict[str, str]] = [{"role": "system", "content": MULTITURN_SYSTEM}]
+    for record in [*prefix, *retrieved]:
+        messages.append({"role": "user", "content": (record.parent_text or "").strip()})
+        messages.append({"role": "assistant", "content": record.text.strip()})
+    last = target.strip()
+    if n > 1:
+        last = f"{last}\n\nOptions requested: {n}"
+    messages.append({"role": "user", "content": last})
+    return messages
+
+
+def _single_turn_examples(
+    connection: sqlite3.Connection,
+    embedder: Embedder,
+    query: str,
+    *,
+    kind: str,
+    examples: int,
+    before: str | None,
+    exclude_ids: set[str] | None,
+) -> list[Record]:
     chosen: list[Record] = []
     if kind == "reply":
-        # Lead with replies to similar parent posts, so the model sees parent -> reply pairs.
         pairs = search(
             connection,
             embedder,
@@ -89,29 +189,35 @@ def generate_drafts(
         )
         chosen = [hit.record for hit in pairs]
     taken = {record.id for record in chosen} | set(exclude_ids or ())
-    hits = search(
-        connection,
-        embedder,
-        query,
-        kind=kind,
-        limit=examples - len(chosen),
-        before=before,
-        exclude_ids=taken,
-    )
-    chosen.extend(hit.record for hit in hits)
-    system, user = build_prompt(
-        style_guide=style_guide,
-        kind=kind,
-        topic=topic,
-        parent=parent,
-        n=n,
-        examples=chosen,
-    )
-    raw = llm.complete(system, user, temperature=temperature)
-    options = parse_options(raw)[:n]
-    if not options:
-        raise RuntimeError("the model returned no draft text")
-    return Drafts(options=options, examples=chosen)
+    remaining = examples - len(chosen)
+    if remaining > 0:
+        hits = search(
+            connection,
+            embedder,
+            query,
+            kind=kind,
+            limit=remaining,
+            before=before,
+            exclude_ids=taken,
+        )
+        chosen.extend(hit.record for hit in hits)
+    return chosen
+
+
+def _normalize_mode(mode: str) -> str:
+    key = mode.strip().lower()
+    if key not in {"multiturn", "single"}:
+        raise ValueError("mode must be multiturn or single")
+    return key
+
+
+def _check_counts(*, n: int, retrieved: int, prefix_size: int) -> None:
+    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 10:
+        raise ValueError("n must be an integer from 1 to 10")
+    if isinstance(retrieved, bool) or not isinstance(retrieved, int) or retrieved < 0:
+        raise ValueError("retrieved must be zero or a positive integer")
+    if isinstance(prefix_size, bool) or not isinstance(prefix_size, int) or prefix_size < 1:
+        raise ValueError("prefix size must be at least 1")
 
 
 def build_prompt(

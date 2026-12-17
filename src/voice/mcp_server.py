@@ -24,13 +24,21 @@ mcp = MCPServer(
 
 
 @mcp.tool()
-def write_like_orlie(text: str, format: str = "reply", n: int = 3) -> str:
+def write_like_orlie(
+    text: str,
+    format: str = "reply",
+    n: int = 3,
+    mode: str = "multiturn",
+    depolish: bool = True,
+) -> str:
     """Draft text that sounds like orlie (@sunglassesface).
 
     format is reply, post, or essay.
     For a reply, text is the post being replied to.
     For a post or an essay, text is the topic.
     n is how many drafts to return (1-10). Drafts are separated by a line of ---.
+    mode is multiturn (chat history of real replies) or single (one prompt).
+    depolish removes quotes, duplicate lines, dashes, and tacked-on lol.
     """
     if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 10:
         raise ToolError("n must be an integer from 1 to 10")
@@ -60,6 +68,8 @@ def write_like_orlie(text: str, format: str = "reply", n: int = 3) -> str:
                 topic=None if kind == "reply" else text,
                 parent=text if kind == "reply" else None,
                 n=n,
+                mode=mode,
+                depolish=depolish,
             )
         finally:
             connection.close()

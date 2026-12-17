@@ -19,8 +19,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length))
-        user = body["messages"][-1]["content"]
-        Handler.prompts.append(user)
+        messages = body["messages"]
+        user = messages[-1]["content"]
+        Handler.prompts.append("\n".join(message.get("content", "") for message in messages))
         if user.startswith("Write a style guide"):
             content = STYLE_GUIDE
         else:
@@ -139,11 +140,7 @@ def test_cli_on_the_fixture(
     key = json.loads((out / "answer_key.json").read_text(encoding="utf-8"))
     assert key["holdout"] == 2
     assert "x:109" not in comparison
-    eval_prompts = [
-        prompt
-        for prompt in Handler.prompts
-        if "Options requested: 1" in prompt and "PARENT POST" in prompt
-    ]
+    eval_prompts = Handler.prompts[-2:]
     assert len(eval_prompts) == 2
     for prompt in eval_prompts:
         for held in HOLDOUT_REPLIES:

@@ -19,8 +19,19 @@ class FakeLLM:
     def __init__(self) -> None:
         self.users: list[str] = []
 
-    def complete(self, system: str, user: str, *, temperature: float = 0.7) -> str:
-        self.users.append(user)
+    def complete(
+        self,
+        system: str,
+        user: str = "",
+        *,
+        temperature: float = 0.7,
+        messages: list | None = None,
+        reasoning: bool | None = None,
+    ) -> str:
+        if messages:
+            self.users.append("\n".join(message.get("content", "") for message in messages))
+        else:
+            self.users.append(user)
         return "drafted reply that is not in the corpus"
 
 
@@ -84,7 +95,7 @@ def test_eval_writes_a_blind_comparison_and_a_separate_key(tmp_path: Path, index
         other = "B" if item["real"] == "A" else "A"
         assert side == real.text
         assert _slot(comparison, item["item"], other) == "drafted reply that is not in the corpus"
-        assert "Example 1" in llm.users[item["item"] - 1]
+        assert real.parent_text in llm.users[item["item"] - 1]
 
 
 def test_holdout_needs_two_dated_replies(tmp_path: Path):

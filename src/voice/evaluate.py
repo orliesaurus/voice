@@ -55,6 +55,11 @@ def run_eval(
     examples: int = 8,
     seed: int = 0,
     temperature: float = 0.7,
+    mode: str = "multiturn",
+    prefix_size: int = 144,
+    retrieved: int = 6,
+    depolish: bool = True,
+    reasoning: bool | None = None,
 ) -> dict:
     records = load_records(connection)
     skipped_no_parent = _parentless_reply_count(records)
@@ -83,6 +88,11 @@ def run_eval(
             temperature=temperature,
             before=cutoff,
             exclude_ids=excluded,
+            mode=mode,
+            prefix_size=prefix_size,
+            retrieved=retrieved,
+            depolish=depolish,
+            reasoning=reasoning,
         )
         generated = drafted.options[0]
         if rng.random() < 0.5:
