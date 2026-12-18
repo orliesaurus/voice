@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite_vec
 
 from voice.embed import Embedder
+from voice.ingest import parse_date
 from voice.models import TYPES, Record, read_jsonl
 
 # Standard RRF constant. Rank 1 contributes 1/61, rank 2 contributes 1/62, and so on.
@@ -119,6 +120,11 @@ def search(
     how he answered similar parent posts.
     """
     _check_embedder(connection, embedder)
+    if before is not None:
+        normalized = parse_date(before)
+        if normalized is None:
+            raise ValueError(f"invalid cutoff timestamp {before!r}")
+        before = normalized
     if kind is not None and kind not in TYPES:
         raise ValueError(f"unknown type {kind!r}")
     exclude = exclude_ids or set()

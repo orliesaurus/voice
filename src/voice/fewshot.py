@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from voice.ingest import is_before
 from voice.models import Record
 from voice.store import Embedder, load_records, search
 
@@ -96,7 +97,7 @@ def _eligible(record: Record, *, before: str | None, excluded: set[str]) -> bool
         return False
     if record.id in excluded:
         return False
-    if before is not None and record.date is not None and not record.date < before:
+    if before is not None and not is_before(record.date, before):
         return False
     return True
 

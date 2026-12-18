@@ -117,6 +117,33 @@ def test_holdout_needs_two_dated_replies(tmp_path: Path):
         holdout_replies(only, 1)
 
 
+def test_holdout_keeps_an_earlier_group_when_timestamps_match():
+    from voice.evaluate import holdout_replies
+    from voice.models import Record
+
+    def reply(name: str, date: str) -> Record:
+        return Record(
+            id=name,
+            type="reply",
+            date=date,
+            length=len(name),
+            source="note.md",
+            text=name,
+            parent_text=f"parent of {name}",
+        )
+
+    same_day = "2024-06-01T00:00:00+00:00"
+    earlier = "2024-05-01T00:00:00+00:00"
+    records = [reply("early", earlier), reply("noon-a", same_day), reply("noon-b", same_day)]
+    held, cutoff = holdout_replies(records, 1)
+    assert cutoff == same_day
+    assert {record.id for record in held} == {"noon-a", "noon-b"}
+    assert earlier < cutoff
+
+    with pytest.raises(ValueError, match="distinct"):
+        holdout_replies([reply("a", same_day), reply("b", same_day)], 1)
+
+
 def _slot(comparison: str, item: int, side: str) -> str:
     section = comparison.split(f"## {item}")[1].split("\n## ")[0]
     chunk = section.split(f"**{side}**")[1]

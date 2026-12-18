@@ -6,6 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from voice.ingest import is_before
 from voice.models import Record
 from voice.store import load_records
 
@@ -30,7 +31,7 @@ def export_pairs(
         if not record.parent_text or not record.text.strip():
             skipped_no_parent += 1
             continue
-        if before is not None and record.date is not None and record.date >= before:
+        if before is not None and not is_before(record.date, before):
             skipped_cutoff += 1
             continue
         kept.append(record)

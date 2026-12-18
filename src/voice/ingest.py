@@ -283,7 +283,12 @@ def ingest_path(
 
 
 def parse_date(value: str | None) -> str | None:
-    """Normalize Twitter, ISO, or YYYY-MM-DD dates to timezone-aware ISO 8601."""
+    """Normalize Twitter, ISO, or YYYY-MM-DD dates to UTC ISO 8601.
+
+    Aware timestamps are converted to UTC before they are stored. Retrieval,
+    holdout, and export compare these strings, and mixed offsets do not sort
+    in chronological order.
+    """
     if not value or not str(value).strip():
         return None
     raw = str(value).strip()
@@ -304,7 +309,26 @@ def parse_date(value: str | None) -> str | None:
             return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
     return parsed.isoformat()
+
+
+def is_before(stamp: str | None, cutoff: str) -> bool:
+    """True when `stamp` is missing or strictly earlier than `cutoff`.
+
+    Both sides are parsed as instants, so `Z` and `+00:00` for the same moment
+    compare equal. An unparseable cutoff is rejected.
+    """
+    if stamp is None:
+        return True
+    right = parse_date(cutoff)
+    if right is None:
+        raise ValueError(f"invalid cutoff timestamp {cutoff!r}")
+    left = parse_date(stamp)
+    if left is None:
+        return stamp < right
+    return left < right
 
 
 def _ingest_files(

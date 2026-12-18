@@ -175,6 +175,15 @@ def test_parse_date_formats():
     assert parse_date(None) is None
 
 
+def test_parse_date_normalizes_offsets_to_utc():
+    earlier = parse_date("2024-01-01T04:00:00+00:00")
+    later = parse_date("2024-01-01T00:30:00-05:00")
+    assert earlier == "2024-01-01T04:00:00+00:00"
+    assert later == "2024-01-01T05:30:00+00:00"
+    assert later > earlier
+    assert parse_date("2024-01-01T04:00:00Z") == earlier
+
+
 def test_missing_path(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
         ingest_path(tmp_path / "nope")

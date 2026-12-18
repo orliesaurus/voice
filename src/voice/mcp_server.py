@@ -10,7 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from voice.embed import open_embedder
 from voice.generate import generate_drafts, normalize_format
-from voice.llm import llm_from_env
+from voice.llm import llm_from_env, load_dotenv
 from voice.store import connect, read_meta
 from voice.style import read_style_guide
 
@@ -81,6 +81,8 @@ def write_like_orlie(
 
 
 def main() -> None:
+    # `voice mcp` loads .env in the CLI. This entry point is `voice-mcp`.
+    load_dotenv()
     mcp.run(transport="stdio")
 
 

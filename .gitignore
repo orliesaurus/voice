@@ -1,5 +1,6 @@
 # Corpus, exports, and indexes. These are personal writing, not source.
-data/
+# Only the repo-root data directory. tests/fixtures/**/data/ holds synthetic archives.
+/data/
 corpus/
 *.db
 *.db-journal

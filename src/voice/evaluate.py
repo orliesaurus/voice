@@ -36,8 +36,25 @@ def holdout_replies(records: list[Record], holdout_n: int) -> tuple[list[Record]
             "need at least two dated replies with parent text for a time holdout "
             f"({skipped} replies have no parent text and were skipped)"
         )
-    count = min(holdout_n, len(replies) - 1)
-    held = replies[-count:]
+    groups: list[list[Record]] = []
+    for record in replies:
+        if not groups or groups[-1][0].date != record.date:
+            groups.append([record])
+        else:
+            groups[-1].append(record)
+    if len(groups) < 2:
+        raise ValueError("need at least two distinct reply timestamps for a time holdout")
+    # Hold out whole timestamp groups from the newest backward. A sibling left
+    # at the cutoff would be dropped by `date < cutoff` and the eval would
+    # have no reply examples. Always keep the earliest group for retrieval.
+    held_groups: list[list[Record]] = []
+    count = 0
+    for group in reversed(groups[1:]):
+        if held_groups and count + len(group) > holdout_n:
+            break
+        held_groups.append(group)
+        count += len(group)
+    held = [record for group in reversed(held_groups) for record in group]
     cutoff = held[0].date
     if cutoff is None:
         raise ValueError("holdout reply is missing a date")

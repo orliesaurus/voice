@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,18 @@ def test_tool_is_registered_and_drafts(
 
     with pytest.raises(ToolError):
         asyncio.run(mcp.call_tool("write_like_orlie", {"text": "hi", "format": "sonnet", "n": 1}))
+
+
+def test_voice_mcp_loads_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("VOICE_LLM_MODEL=from-dotenv\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("VOICE_LLM_MODEL", raising=False)
+    monkeypatch.setattr("voice.mcp_server.mcp.run", lambda *args, **kwargs: None)
+    from voice.mcp_server import main
+
+    main()
+    assert os.environ["VOICE_LLM_MODEL"] == "from-dotenv"
 
 
 def _render(response: object) -> str:

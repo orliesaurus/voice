@@ -8,7 +8,7 @@ from pathlib import Path
 from voice.embed import HashEmbedder
 from voice.export import export_pairs
 from voice.ingest import MapFetcher, ingest_path
-from voice.models import write_jsonl
+from voice.models import Record, write_jsonl
 from voice.store import connect, index_corpus
 
 
@@ -46,3 +46,39 @@ def test_export_pairs_and_cutoff(tmp_path: Path, fixtures: Path):
         assert trimmed["skipped_cutoff"] == 2
     finally:
         connection.close()
+
+
+def test_export_cutoff_treats_z_and_offset_as_the_same_instant(tmp_path: Path):
+    records = [
+        Record(
+            id="x:early",
+            type="reply",
+            date="2024-05-01T11:00:00+00:00",
+            length=5,
+            source="t",
+            text="earlier",
+            parent_text="parent early",
+        ),
+        Record(
+            id="x:same",
+            type="reply",
+            date="2024-05-01T12:00:00+00:00",
+            length=4,
+            source="t",
+            text="same",
+            parent_text="parent same",
+        ),
+    ]
+    corpus = tmp_path / "corpus.jsonl"
+    database = tmp_path / "voice.db"
+    write_jsonl(corpus, records)
+    index_corpus(corpus, database, HashEmbedder())
+    connection = connect(database)
+    try:
+        output = tmp_path / "pairs.jsonl"
+        counts = export_pairs(connection, output, before="2024-05-01T12:00:00Z")
+    finally:
+        connection.close()
+    ids = {json.loads(line)["id"] for line in output.read_text(encoding="utf-8").splitlines()}
+    assert ids == {"x:early"}
+    assert counts["skipped_cutoff"] == 1
