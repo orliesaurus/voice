@@ -1,0 +1,11 @@
+created_at_utc,id,source,text
+2026-12-12T04:24:09+00:00,9001,Timeline,Best party in town is here right now https://t.co/xxxx
+2026-12-12T04:22:09+00:00,9002,Timeline,@someone I don't think that's how it went down
+2026-12-12T04:20:00+00:00,9003,Timeline,"@alice @bob this one has a comma, and then more"
+2026-12-12T04:18:00+00:00,9004,Search,"@carol sure, but
+only if it stays short"
+2026-12-12T04:16:00+00:00,9005,Timeline,RT @someone: please engage with my thread
+2026-12-12T04:14:00+00:00,9006,Timeline,https://t.co/onlylink
+2026-12-12T04:12:00+00:00,9007,Timeline,@someone https://t.co/onlylink
+2026-12-12T04:10:00+00:00,9008,OtherApp,https://example.com/only-a-link
+2026-12-12T04:08:00+00:00,9009,OtherApp,A plain post with no link
